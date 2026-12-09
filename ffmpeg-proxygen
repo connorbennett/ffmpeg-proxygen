@@ -53,6 +53,7 @@ class ProxygenError(Exception):
 class Job:
     source: Path
     destination: Path
+    legacy_destination: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -734,17 +735,17 @@ def proxy_one(
 ) -> Result:
     destination = job.destination
     temporary: Path | None = None
-    if destination.exists():
-        if not destination.is_file():
-            return Result(job, "failed", f"destination exists but is not a file: {destination}")
+    if destination.exists() and not destination.is_file():
+        return Result(job, "failed", f"destination exists but is not a file: {destination}")
+    existing = destination if destination.is_file() else job.legacy_destination
+    if not args.overwrite and existing is not None and existing.is_file():
         retry_incomplete_braw = (
             job.source.suffix.lower() == ".braw"
-            and not args.overwrite
-            and not is_readable_media_file(destination, args.ffprobe)
+            and not is_readable_media_file(existing, args.ffprobe)
         )
-        if not args.overwrite and not retry_incomplete_braw:
+        if not retry_incomplete_braw:
             with print_lock:
-                info(f"SKIP  {job.source} (destination already exists)")
+                info(f"SKIP  {job.source} (proxy already exists: {existing})")
             return Result(job, "skipped")
         if retry_incomplete_braw:
             with print_lock:
@@ -831,7 +832,7 @@ def proxy_one(
         return Result(job, "failed", str(exc))
 
 
-def discover_jobs(source_root: Path, destination_root: Path) -> list[Job]:
+def discover_jobs(source_root: Path, destination_root: Path, suffix: str = "_proxy") -> list[Job]:
     sources = sorted(
         (
             source
@@ -840,12 +841,14 @@ def discover_jobs(source_root: Path, destination_root: Path) -> list[Job]:
         ),
         key=lambda path: str(path).lower(),
     )
+    destinations = {}
+    for source in sources:
+        legacy = (destination_root / source.relative_to(source_root)).with_suffix(".mov")
+        destinations[source] = (legacy.with_name(f"{legacy.stem}{suffix}.mov"), legacy)
+    destination_names = {str(path).casefold() for path, _ in destinations.values()}
     jobs = [
-        Job(
-            source=source,
-            destination=(destination_root / source.relative_to(source_root)).with_suffix(".mov"),
-        )
-        for source in sources
+        Job(source, path, legacy if str(legacy).casefold() not in destination_names else None)
+        for source, (path, legacy) in destinations.items()
     ]
 
     collisions: dict[Path, list[Path]] = {}
@@ -907,6 +910,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="scale proxies to 720 pixels high, preserving aspect ratio",
     )
     parser.set_defaults(proxy_height=None)
+    parser.add_argument("--suffix", default="_proxy", help="append this suffix before .mov (default: _proxy)")
     parser.add_argument("--overwrite", action="store_true", help="replace completed proxy files")
     parser.add_argument("--dry-run", action="store_true", help="list jobs without transcoding")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable (default: ffmpeg)")
@@ -927,6 +931,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 
 def validate_arguments(args: argparse.Namespace) -> tuple[Path, Path]:
+    if any(char in args.suffix for char in "/\\\0"):
+        raise ProxygenError("--suffix must be part of a filename")
     if args.jobs < 1:
         raise ProxygenError("--jobs must be at least 1")
     if args.ffmpeg_threads < 0:
@@ -960,7 +966,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     try:
         source_root, destination_root = validate_arguments(args)
-        jobs = discover_jobs(source_root, destination_root)
+        jobs = discover_jobs(source_root, destination_root, args.suffix)
     except ProxygenError as exc:
         error(str(exc))
         return 2

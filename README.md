@@ -6,7 +6,7 @@ An Apple-Silicon-oriented command-line tool for creating H.264 QuickTime proxy f
 ./ffmpeg-proxygen /Volumes/CameraMedia /Volumes/Proxies
 ```
 
-The proxy tree mirrors every source subfolder. Each output uses the same source base name with a `.mov` extension, for example `A001C001_0101AB.mov` becomes `A001C001_0101AB.mov` in the matching output subfolder.
+The proxy tree mirrors every source subfolder. Each output adds `_proxy` before the `.mov` extension. For example, `A001C001_0101AB.mov` becomes `A001C001_0101AB_proxy.mov` in the matching output subfolder.
 
 ## Prebuilt Apple Silicon executable
 
@@ -17,7 +17,7 @@ chmod +x ffmpeg-proxygen-macos-arm64
 sudo mv ffmpeg-proxygen-macos-arm64 /usr/local/bin/ffmpeg-proxygen
 ```
 
-The executable bundles the Python runtime and BRAW bridge, but it still requires FFmpeg (and, for `.braw` clips, the installed Blackmagic RAW SDK) as described below. It is ad-hoc signed, but not Developer ID-signed or notarized, so macOS may require you to approve it before its first use.
+The executable supports `--suffix`, defaults to `_proxy`, and reuses existing legacy proxies. It bundles the Python runtime and BRAW bridge. All conversions require FFmpeg, and `.braw` clips also require the installed Blackmagic RAW SDK. The executable is ad-hoc signed, so macOS may require you to approve it before its first use.
 
 ## Output characteristics
 
@@ -59,13 +59,14 @@ Camera/lens metadata is copied when it is exposed by FFmpeg and supported by the
   --ffmpeg-threads N        threads per FFmpeg process; 0 lets FFmpeg decide
   --1080p                   scale to 1080 pixels high (aspect ratio retained)
   --720p                    scale to 720 pixels high (aspect ratio retained)
+  --suffix SUFFIX           append this suffix before .mov (default: _proxy)
   --overwrite               replace already-completed output files
   --dry-run                 show the mapped jobs without writing files
   --ffmpeg PATH             use a particular FFmpeg executable
   --ffprobe PATH            use a particular FFprobe executable
 ```
 
-Existing outputs are skipped unless `--overwrite` is used. Outputs are first written to a hidden temporary `.mov` in the destination directory and renamed into place only after FFmpeg succeeds, so interrupted encodes do not leave a proxy that looks complete.
+Existing outputs, including legacy same-name proxies, are skipped unless `--overwrite` is used or an existing BRAW proxy is unreadable. Legacy files keep their original names for any projects that already reference them. Outputs are first written to a hidden temporary `.mov` in the destination directory and renamed into place only after FFmpeg succeeds.
 
 ## Requirements
 
