@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -220,8 +221,8 @@ def ffprobe(source: Path, ffprobe_bin: str) -> dict[str, Any]:
             "-v",
             "error",
             "-show_entries",
-            "format_tags:stream=index,codec_type,codec_name,channels,channel_layout,avg_frame_rate,r_frame_rate,"
-            "color_range,color_space,color_transfer,color_primaries:stream_tags",
+            "format_tags:stream=index,codec_type,codec_name,pix_fmt,nb_frames,channels,channel_layout,avg_frame_rate,r_frame_rate,"
+            "color_range,color_space,color_transfer,color_primaries:stream_tags:stream_side_data=rotation",
             "-of",
             "json",
             str(source),
@@ -347,33 +348,89 @@ def neutralize_generated_mov_channel_layout(path: Path) -> int:
             mapped.close()
 
 
-def source_colour_options(video_stream: dict[str, Any] | None) -> list[str]:
-    """Preserve valid colour signalling when ffprobe exposes it."""
-    if not video_stream:
-        return []
+def is_full_range(video_stream: dict[str, Any]) -> bool:
+    return video_stream.get("color_range") == "pc" or str(
+        video_stream.get("pix_fmt", "")
+    ).startswith("yuvj")
 
+
+def is_rotated(video_stream: dict[str, Any]) -> bool:
+    """True for clips such as portrait phone video, stored sideways with a rotation flag."""
+    return any(data.get("rotation") for data in video_stream.get("side_data_list", []))
+
+
+def output_colour(video_stream: dict[str, Any]) -> dict[str, str]:
+    """The proxy's colour signalling: the source's own, always in video range."""
+    colour = {
+        key: str(value)
+        for key in ("color_space", "color_transfer", "color_primaries")
+        if (value := video_stream.get(key)) and value not in {"unknown", "unspecified", "reserved"}
+    }
+    if is_full_range(video_stream) or video_stream.get("color_range") == "tv":
+        colour["color_range"] = "tv"
+    return colour
+
+
+def source_colour_options(video_stream: dict[str, Any]) -> list[str]:
+    """Signal the output colour on the encoder."""
     mapping = {
         "color_range": "-color_range",
         "color_space": "-colorspace",
         "color_transfer": "-color_trc",
         "color_primaries": "-color_primaries",
     }
-    options: list[str] = []
-    for source_key, ffmpeg_option in mapping.items():
-        value = video_stream.get(source_key)
-        if value and value not in {"unknown", "unspecified", "reserved"}:
-            options.extend([ffmpeg_option, str(value)])
-    return options
+    return [
+        part
+        for key, value in output_colour(video_stream).items()
+        for part in (mapping[key], value)
+    ]
 
 
-def video_filter(*, proxy_height: int | None, hardware_frames: bool) -> str | None:
-    """Return the smallest filter graph needed for the selected output size."""
-    if proxy_height is not None:
-        if hardware_frames:
-            return f"scale_vt=-2:{proxy_height}"
-        return f"scale=-2:{proxy_height}:flags=lanczos,format=nv12"
-    # Software-decoded frames still need a VideoToolbox-compatible pixel format.
-    return None if hardware_frames else "format=nv12"
+def colour_filter(video_stream: dict[str, Any]) -> str | None:
+    """Signal the output colour on the frames, which newer FFmpeg encoders read instead."""
+    mapping = {
+        "color_range": "range",
+        "color_space": "colorspace",
+        "color_transfer": "color_trc",
+        "color_primaries": "color_primaries",
+    }
+    settings = [f"{mapping[key]}={value}" for key, value in output_colour(video_stream).items()]
+    return "setparams=" + ":".join(settings) if settings else None
+
+
+def braw_video_filter(proxy_height: int | None) -> str:
+    """Convert the bridge's full-range RGB frames to tagged, video-range BT.709.
+
+    Without an explicit matrix, FFmpeg converts RGB with BT.601 coefficients and
+    leaves the result untagged, so HD players display the wrong colours.
+    """
+    size = f"-2:{proxy_height}:" if proxy_height is not None else ""
+    return (
+        f"scale={size}flags=lanczos:out_color_matrix=bt709:out_range=tv,format=nv12,"
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+    )
+
+
+def video_filter(
+    *, proxy_height: int | None, hardware_frames: bool, video_stream: dict[str, Any]
+) -> str | None:
+    """Return the smallest filter graph needed for the output size and colour range."""
+    filters: list[str] = []
+    if hardware_frames:
+        if proxy_height is not None:
+            filters.append(f"scale_vt=-2:{proxy_height}")
+    else:
+        scale = [f"-2:{proxy_height}"] if proxy_height is not None else []
+        if is_full_range(video_stream):
+            scale.append("in_range=pc:out_range=tv")
+        if scale:
+            filters.append(f"scale={':'.join(scale)}:flags=lanczos")
+        # Software frames still need a VideoToolbox-compatible pixel format.
+        filters.append("format=nv12")
+    colour = colour_filter(video_stream)
+    if colour:
+        filters.append(colour)
+    return ",".join(filters) or None
 
 
 def build_ffmpeg_command(
@@ -394,11 +451,16 @@ def build_ffmpeg_command(
     command = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y"]
     if ffmpeg_threads >= 0:
         command.extend(["-threads", str(ffmpeg_threads)])
+    # Frames that stay in VideoToolbox are neither range-converted nor turned upright.
+    hardware_frames = hardware_decode and not (
+        is_full_range(video_stream) or is_rotated(video_stream)
+    )
     if hardware_decode:
+        # FFmpeg otherwise drops frames that fail to decode and still reports success.
+        command.extend(["-xerror", "-hwaccel", "videotoolbox"])
+    if hardware_frames:
         # Keeps decode, scale, and encode in VideoToolbox when the source codec permits it.
-        command.extend(
-            ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]
-        )
+        command.extend(["-hwaccel_output_format", "videotoolbox_vld"])
     command.extend(["-i", str(source)])
 
     command.extend(
@@ -431,7 +493,9 @@ def build_ffmpeg_command(
         ]
     )
 
-    filter_graph = video_filter(proxy_height=proxy_height, hardware_frames=hardware_decode)
+    filter_graph = video_filter(
+        proxy_height=proxy_height, hardware_frames=hardware_frames, video_stream=video_stream
+    )
     if filter_graph:
         command.extend(["-vf", filter_graph])
 
@@ -570,7 +634,15 @@ def build_braw_ffmpeg_command(
             "-fps_mode:v",
             "passthrough",
             "-vf",
-            video_filter(proxy_height=proxy_height, hardware_frames=False) or "format=nv12",
+            braw_video_filter(proxy_height),
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-shortest",
         ]
     )
@@ -620,6 +692,18 @@ def is_readable_media_file(path: Path, ffprobe_bin: str) -> bool:
     except ProxygenError:
         return False
     return True
+
+
+def missing_frames(probe: dict[str, Any], output: Path, ffprobe_bin: str) -> int:
+    """How many frames the proxy lacks, or 0 where the source does not state its count."""
+    counts = []
+    for candidate in (probe, ffprobe(output, ffprobe_bin)):
+        video = stream_with_type(candidate, "video") or {}
+        try:
+            counts.append(int(video["nb_frames"]))
+        except (KeyError, ValueError):
+            return 0
+    return max(0, counts[0] - counts[1])
 
 
 def process_error(process: subprocess.Popen[str], label: str) -> str:
@@ -791,6 +875,10 @@ def proxy_one(
             proxy_height=args.proxy_height,
         )
         succeeded, hardware_error = run_ffmpeg(hardware_command)
+        if succeeded:
+            missing = missing_frames(probe, temporary, args.ffprobe)
+            if missing:
+                succeeded, hardware_error = False, f"{missing} frame(s) were not decoded"
         if not succeeded:
             temporary.unlink(missing_ok=True)
             with print_lock:
@@ -837,23 +925,43 @@ def discover_jobs(source_root: Path, destination_root: Path, suffix: str = "_pro
         (
             source
             for source in source_root.rglob("*")
-            if source.is_file() and source.suffix.lower() in VIDEO_EXTENSIONS
+            # Dotfiles are never clips: macOS leaves "._NAME.mov" companions on camera cards.
+            if not source.name.startswith(".")
+            and source.suffix.lower() in VIDEO_EXTENSIONS
+            and source.is_file()
         ),
         key=lambda path: str(path).lower(),
     )
+    legacies = {
+        source: (destination_root / source.relative_to(source_root)).with_suffix(".mov")
+        for source in sources
+    }
+    # Compared case-insensitively, because macOS volumes usually are.
+    name_counts = Counter(str(legacy).casefold() for legacy in legacies.values())
     destinations = {}
-    for source in sources:
-        legacy = (destination_root / source.relative_to(source_root)).with_suffix(".mov")
-        destinations[source] = (legacy.with_name(f"{legacy.stem}{suffix}.mov"), legacy)
+    for source, legacy in legacies.items():
+        if name_counts[str(legacy).casefold()] > 1:
+            # A001.mov and A001.mp4 would share a proxy name, so keep the source extension.
+            # An unlabelled legacy proxy could belong to either clip, so it is not reused.
+            name = f"{legacy.stem}_{source.suffix[1:].lower()}{suffix}.mov"
+            destinations[source] = (legacy.with_name(name), None)
+        else:
+            destinations[source] = (legacy.with_name(f"{legacy.stem}{suffix}.mov"), legacy)
     destination_names = {str(path).casefold() for path, _ in destinations.values()}
     jobs = [
-        Job(source, path, legacy if str(legacy).casefold() not in destination_names else None)
+        Job(
+            source,
+            path,
+            legacy
+            if legacy is not None and str(legacy).casefold() not in destination_names
+            else None,
+        )
         for source, (path, legacy) in destinations.items()
     ]
 
-    collisions: dict[Path, list[Path]] = {}
+    collisions: dict[str, list[Path]] = {}
     for job in jobs:
-        collisions.setdefault(job.destination, []).append(job.source)
+        collisions.setdefault(str(job.destination).casefold(), []).append(job.source)
     duplicates = {output: inputs for output, inputs in collisions.items() if len(inputs) > 1}
     if duplicates:
         rendered = "\n".join(

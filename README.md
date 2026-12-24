@@ -8,6 +8,8 @@ An Apple-Silicon-oriented command-line tool for creating H.264 QuickTime proxy f
 
 The proxy tree mirrors every source subfolder. Each output adds `_proxy` before the `.mov` extension. For example, `A001C001_0101AB.mov` becomes `A001C001_0101AB_proxy.mov` in the matching output subfolder.
 
+If two clips in one folder differ only by extension, such as `A001.mov` and `A001.mp4`, each proxy also keeps its source extension: `A001_mov_proxy.mov` and `A001_mp4_proxy.mov`. Hidden files, including the `._` files that macOS leaves on camera cards, are ignored.
+
 ## Prebuilt Apple Silicon executable
 
 The repository includes a standalone Apple-Silicon (`arm64`) command-line build at [`dist/ffmpeg-proxygen-macos-arm64`](dist/ffmpeg-proxygen-macos-arm64). Download it, make it executable, and place it somewhere on your `PATH`:
@@ -19,6 +21,8 @@ sudo mv ffmpeg-proxygen-macos-arm64 /usr/local/bin/ffmpeg-proxygen
 
 The executable supports `--suffix`, defaults to `_proxy`, and reuses existing legacy proxies. It bundles the Python runtime and BRAW bridge. All conversions require FFmpeg, and `.braw` clips also require the installed Blackmagic RAW SDK. The executable is ad-hoc signed, so macOS may require you to approve it before its first use.
 
+To rebuild it after a change, run `scripts/build-macos-arm64.sh` on an Apple Silicon Mac. Run the tests with `python3 -m unittest discover -s tests`.
+
 ## Output characteristics
 
 - H.264 High Profile, encoded with `h264_videotoolbox`
@@ -28,7 +32,9 @@ The executable supports `--suffix`, defaults to `_proxy`, and reuses existing le
 - every source audio stream is stream-copied, preserving its codec, channels, sample rate, and layout
 - for sources with more than two discrete channels and no source speaker-layout declaration, removes FFmpeg's generated 5.1 layout tag so Premiere recognises the proxy as matching discrete multichannel audio
 - source global metadata, video-stream metadata, chapters, and source timecode are copied; the timecode is written as a QuickTime timecode track
-- VideoToolbox hardware decode + scale + encode is attempted first. Unsupported decode formats retry with CPU decode/scale while still using the Apple media engine for H.264 encode.
+- VideoToolbox hardware decode + scale + encode is attempted first. Unsupported decode formats, and clips that lose frames in hardware decode, retry with CPU decode/scale while still using the Apple media engine for H.264 encode.
+- colour tags are kept; full-range sources are converted to video range, which editing software expects from a proxy
+- clips stored sideways with a rotation flag, such as portrait phone video, are turned upright
 
 ## Blackmagic RAW (`.braw`)
 
@@ -37,6 +43,7 @@ The executable supports `--suffix`, defaults to `_proxy`, and reuses existing le
 - uses the SDK to decode RGB frames to a pipe consumed directly by FFmpeg;
 - at `--1080p` or `--720p`, uses the smallest native BRAW decode scale that has at least the requested height, then FFmpeg makes the final frame; source-resolution output decodes at the source's full native size;
 - streams native little-endian PCM audio into FFmpeg, retaining the source channel count, sample rate, bit depth, and samples;
+- converts the decoded RGB frames to video-range BT.709 and tags the proxy to match;
 - reads the BRAW source frame rate and timecode; and
 - embeds the available camera model, lens, reel, scene/take, recording-date, and BRAW viewing metadata in the MOV metadata tags.
 
