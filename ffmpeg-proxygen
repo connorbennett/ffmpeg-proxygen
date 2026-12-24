@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -366,6 +367,19 @@ def source_colour_options(video_stream: dict[str, Any] | None) -> list[str]:
     return options
 
 
+def braw_video_filter(proxy_height: int | None) -> str:
+    """Convert the bridge's full-range RGB frames to tagged, video-range BT.709.
+
+    Without an explicit matrix, FFmpeg converts RGB with BT.601 coefficients and
+    leaves the result untagged, so HD players display the wrong colours.
+    """
+    size = f"-2:{proxy_height}:" if proxy_height is not None else ""
+    return (
+        f"scale={size}flags=lanczos:out_color_matrix=bt709:out_range=tv,format=nv12,"
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
+    )
+
+
 def video_filter(*, proxy_height: int | None, hardware_frames: bool) -> str | None:
     """Return the smallest filter graph needed for the selected output size."""
     if proxy_height is not None:
@@ -570,7 +584,15 @@ def build_braw_ffmpeg_command(
             "-fps_mode:v",
             "passthrough",
             "-vf",
-            video_filter(proxy_height=proxy_height, hardware_frames=False) or "format=nv12",
+            braw_video_filter(proxy_height),
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
             "-shortest",
         ]
     )
@@ -837,23 +859,43 @@ def discover_jobs(source_root: Path, destination_root: Path, suffix: str = "_pro
         (
             source
             for source in source_root.rglob("*")
-            if source.is_file() and source.suffix.lower() in VIDEO_EXTENSIONS
+            # Dotfiles are never clips: macOS leaves "._NAME.mov" companions on camera cards.
+            if not source.name.startswith(".")
+            and source.suffix.lower() in VIDEO_EXTENSIONS
+            and source.is_file()
         ),
         key=lambda path: str(path).lower(),
     )
+    legacies = {
+        source: (destination_root / source.relative_to(source_root)).with_suffix(".mov")
+        for source in sources
+    }
+    # Compared case-insensitively, because macOS volumes usually are.
+    name_counts = Counter(str(legacy).casefold() for legacy in legacies.values())
     destinations = {}
-    for source in sources:
-        legacy = (destination_root / source.relative_to(source_root)).with_suffix(".mov")
-        destinations[source] = (legacy.with_name(f"{legacy.stem}{suffix}.mov"), legacy)
+    for source, legacy in legacies.items():
+        if name_counts[str(legacy).casefold()] > 1:
+            # A001.mov and A001.mp4 would share a proxy name, so keep the source extension.
+            # An unlabelled legacy proxy could belong to either clip, so it is not reused.
+            name = f"{legacy.stem}_{source.suffix[1:].lower()}{suffix}.mov"
+            destinations[source] = (legacy.with_name(name), None)
+        else:
+            destinations[source] = (legacy.with_name(f"{legacy.stem}{suffix}.mov"), legacy)
     destination_names = {str(path).casefold() for path, _ in destinations.values()}
     jobs = [
-        Job(source, path, legacy if str(legacy).casefold() not in destination_names else None)
+        Job(
+            source,
+            path,
+            legacy
+            if legacy is not None and str(legacy).casefold() not in destination_names
+            else None,
+        )
         for source, (path, legacy) in destinations.items()
     ]
 
-    collisions: dict[Path, list[Path]] = {}
+    collisions: dict[str, list[Path]] = {}
     for job in jobs:
-        collisions.setdefault(job.destination, []).append(job.source)
+        collisions.setdefault(str(job.destination).casefold(), []).append(job.source)
     duplicates = {output: inputs for output, inputs in collisions.items() if len(inputs) > 1}
     if duplicates:
         rendered = "\n".join(
