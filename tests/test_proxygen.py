@@ -324,12 +324,33 @@ class EndToEndTests(TemporaryFolderTest):
         self.assertEqual(result.returncode, 1)
         self.assertIn("needs ARRI's free art-cmd", result.stderr)
 
+    def test_rotated_clip_is_turned_upright(self):
+        flat = self.make_clip("../flat.mov")
+        rotated = self.source / "A001.mov"
+        subprocess.run(
+            [FFMPEG, "-v", "error", "-display_rotation", "-90", "-i", str(flat), "-c", "copy", str(rotated)],
+            check=True,
+        )
+        probe = proxygen.ffprobe(rotated, "ffprobe")
+        command = proxygen.build_ffmpeg_command(
+            source=rotated, temporary_destination=self.output, probe=probe, ffmpeg_bin="ffmpeg",
+            ffmpeg_threads=0, hardware_decode=True, proxy_height=None,
+        )  # fmt: skip
+        # Frames kept in VideoToolbox would skip FFmpeg's automatic rotation.
+        self.assertNotIn("-hwaccel_output_format", command)
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        video = self.streams(self.output / "A001_proxy.mov")["streams"][0]
+        self.assertEqual((video["width"], video["height"]), (360, 640))
+
     def test_full_range_source_becomes_tagged_video_range(self):
         # Full-range mid grey-ish luma 200 is 16 + 200 * 219 / 255 = 188 in video range.
         subprocess.run(
             [
                 FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=25:d=0.4",
-                "-vf", "format=yuv420p,setparams=range=pc,geq=lum=200:cb=128:cr=128",
+                "-vf",
+                "format=yuv420p,geq=lum=200:cb=128:cr=128,"
+                "setparams=range=pc:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
                 "-color_range", "pc", "-colorspace", "bt709", "-color_primaries", "bt709",
                 "-color_trc", "bt709", "-qp", "0", str(self.source / "A001.mov"),
             ],

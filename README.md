@@ -33,6 +33,7 @@ To rebuild it after a change, run `scripts/build-macos-arm64.sh` on an Apple Sil
 - source global metadata, video-stream metadata, chapters, and source timecode are copied; the timecode is written as a QuickTime timecode track
 - VideoToolbox hardware decode + scale + encode is attempted first. Unsupported decode formats, and clips that lose frames in hardware decode, retry with CPU decode/scale while still using the Apple media engine for H.264 encode.
 - colour tags are kept; full-range sources are converted to video range, which editing software expects from a proxy
+- clips stored sideways with a rotation flag, such as portrait phone video, are turned upright
 
 ## Output formats
 
