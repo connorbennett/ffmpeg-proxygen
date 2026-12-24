@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "ffmpeg-proxygen"
@@ -34,7 +35,16 @@ if "-encoders" in args:
     print("h264_videotoolbox")
     sys.exit()
 if "-hwaccel" in args:
-    sys.exit("no hardware decoding here")
+    if os.environ.get("SHIM_HARDWARE") != "drop":
+        sys.exit("no hardware decoding here")
+    # Imitate a hardware decoder that loses frames without reporting an error.
+    skip = {{"-hwaccel": 2, "-hwaccel_output_format": 2, "-xerror": 1}}
+    kept = []
+    while args:
+        count = skip.get(args[0], 0)
+        kept += [] if count else args[:1]
+        args = args[count or 1:]
+    args = kept[:-1] + ["-frames:v", "3", kept[-1]]
 args = ["libx264" if arg == "h264_videotoolbox" else arg for arg in args]
 os.execv({ffmpeg!r}, ["ffmpeg", *args])
 """
@@ -161,6 +171,47 @@ class EndToEndTests(TemporaryFolderTest):
             sorted(path.name for path in self.output.iterdir()),
             ["A001_mov_proxy.mov", "A001_mp4_proxy.mov"],
         )
+
+    def test_frames_lost_in_hardware_decode_are_recovered(self):
+        self.make_clip("A001.mov")
+        with unittest.mock.patch.dict(os.environ, {"SHIM_HARDWARE": "drop"}):
+            result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("RETRY", result.stdout)
+        video = self.streams(self.output / "A001_proxy.mov")["streams"][0]
+        self.assertEqual(video["nb_frames"], "10")
+
+    def test_full_range_source_becomes_tagged_video_range(self):
+        # Full-range mid grey-ish luma 200 is 16 + 200 * 219 / 255 = 188 in video range.
+        subprocess.run(
+            [
+                FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=black:s=640x360:r=25:d=0.4",
+                "-vf", "format=yuv420p,setparams=range=pc,geq=lum=200:cb=128:cr=128",
+                "-color_range", "pc", "-colorspace", "bt709", "-color_primaries", "bt709",
+                "-color_trc", "bt709", "-qp", "0", str(self.source / "A001.mov"),
+            ],
+            check=True,
+        )  # fmt: skip
+        for extra in ([], ["--720p"]):
+            with self.subTest(extra=extra):
+                result = self.run_tool("--overwrite", *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                proxy = self.output / "A001_proxy.mov"
+                video = self.streams(proxy)["streams"][0]
+                self.assertEqual(video["color_range"], "tv")
+                self.assertEqual(
+                    {video[key] for key in ("color_space", "color_transfer", "color_primaries")},
+                    {"bt709"},
+                )
+                frame = subprocess.run(
+                    [
+                        FFMPEG, "-v", "error", "-i", str(proxy), "-frames:v", "1",
+                        "-vf", "extractplanes=y", "-f", "rawvideo", "pipe:1",
+                    ],
+                    check=True,
+                    capture_output=True,
+                ).stdout  # fmt: skip
+                self.assertAlmostEqual(frame[0], 188, delta=2)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,8 @@ To rebuild it after a change, run `scripts/build-macos-arm64.sh` on an Apple Sil
 - every source audio stream is stream-copied, preserving its codec, channels, sample rate, and layout
 - for sources with more than two discrete channels and no source speaker-layout declaration, removes FFmpeg's generated 5.1 layout tag so Premiere recognises the proxy as matching discrete multichannel audio
 - source global metadata, video-stream metadata, chapters, and source timecode are copied; the timecode is written as a QuickTime timecode track
-- VideoToolbox hardware decode + scale + encode is attempted first. Unsupported decode formats retry with CPU decode/scale while still using the Apple media engine for H.264 encode.
+- VideoToolbox hardware decode + scale + encode is attempted first. Unsupported decode formats, and clips that lose frames in hardware decode, retry with CPU decode/scale while still using the Apple media engine for H.264 encode.
+- colour tags are kept; full-range sources are converted to video range, which editing software expects from a proxy
 
 ## Blackmagic RAW (`.braw`)
 
