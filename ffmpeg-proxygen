@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create Apple-Silicon-accelerated H.264 QuickTime proxy files."""
+"""Create QuickTime proxy files from camera media on Apple Silicon Macs."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ import concurrent.futures
 import json
 import mmap
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from collections import Counter
@@ -22,11 +24,16 @@ from typing import Any, Sequence
 
 VIDEO_EXTENSIONS = {
     ".3gp",
+    ".ari",
+    ".arx",
     ".avi",
     ".braw",
+    ".dv",
+    ".m2t",
     ".m2ts",
     ".m4v",
     ".mkv",
+    ".mod",
     ".mov",
     ".mp4",
     ".mpe",
@@ -34,9 +41,86 @@ VIDEO_EXTENSIONS = {
     ".mpg",
     ".mxf",
     ".mts",
+    ".nev",
+    ".r3d",
+    ".tod",
     ".ts",
     ".webm",
 }
+
+# Decoded by the camera maker's own command-line tool before FFmpeg sees them.
+REDLINE_EXTENSIONS = {".nev", ".r3d"}
+ARRI_FRAME_EXTENSIONS = {".ari", ".arx"}
+
+# Camera originals that neither FFmpeg nor a supported vendor tool can develop.
+UNSUPPORTED_EXTENSIONS = {
+    ".cine": "Phantom Cine RAW",
+    ".crm": "Canon Cinema RAW",
+    ".dng": "CinemaDNG",
+    ".rmf": "Canon Cinema RAW",
+}
+
+REDLINE_LOCATIONS = (
+    "REDCINE-X*/REDCINE-X*.app/Contents/MacOS/REDline",
+    "REDCINE-X*.app/Contents/MacOS/REDline",
+)
+
+# Audio codecs the MOV muxer accepts unchanged. Anything else is decoded to PCM.
+MOV_AUDIO_CODECS = {
+    "aac",
+    "ac3",
+    "alac",
+    "eac3",
+    "mp2",
+    "mp3",
+    "pcm_alaw",
+    "pcm_f32be",
+    "pcm_f32le",
+    "pcm_mulaw",
+    "pcm_s16be",
+    "pcm_s16le",
+    "pcm_s24be",
+    "pcm_s24le",
+    "pcm_s32be",
+    "pcm_s32le",
+}
+
+
+@dataclass(frozen=True)
+class OutputFormat:
+    encoder: str
+    options: tuple[str, ...]
+    pixel_format: str
+    # These formats take --bitrate. ProRes and DNxHR set their own data rate.
+    has_bitrate: bool = False
+    # VideoToolbox encoders take frames straight from the hardware decoder.
+    hardware_frames: bool = False
+
+
+def _prores(profile: str) -> OutputFormat:
+    return OutputFormat(
+        "prores_ks", ("-profile:v", profile, "-vendor", "apl0"), "yuv422p10le"
+    )
+
+
+def _dnxhr(profile: str) -> OutputFormat:
+    return OutputFormat("dnxhd", ("-profile:v", profile), "yuv422p")
+
+
+OUTPUT_FORMATS = {
+    "h264": OutputFormat("h264_videotoolbox", ("-profile:v", "high"), "nv12", True, True),
+    "hevc": OutputFormat(
+        "hevc_videotoolbox", ("-profile:v", "main", "-tag:v", "hvc1"), "nv12", True, True
+    ),
+    "prores-proxy": _prores("proxy"),
+    "prores-lt": _prores("lt"),
+    "prores": _prores("standard"),
+    "prores-hq": _prores("hq"),
+    "dnxhr-lb": _dnxhr("dnxhr_lb"),
+    "dnxhr-sq": _dnxhr("dnxhr_sq"),
+    "dnxhr-hq": _dnxhr("dnxhr_hq"),
+}
+DEFAULT_BITRATE = "4M"
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 BRAW_BRIDGE_SOURCE = SCRIPT_DIRECTORY / "braw-sdk-bridge.cpp"
@@ -76,13 +160,30 @@ def command_exists(command: str) -> bool:
     return shutil.which(command) is not None
 
 
-def has_h264_videotoolbox(ffmpeg_bin: str) -> bool:
+def has_encoder(ffmpeg_bin: str, encoder: str) -> bool:
     """Check the encoder up front so every job does not fail the same way."""
     try:
         output = run_checked([ffmpeg_bin, "-hide_banner", "-encoders"])
     except ProxygenError:
         return False
-    return "h264_videotoolbox" in output
+    return encoder in output.split()
+
+
+def parse_bitrate(value: str) -> str:
+    """Accept FFmpeg-style rates such as 800k or 6.5M."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([kKmM])", value.strip())
+    if not match or float(match[1]) <= 0:
+        raise argparse.ArgumentTypeError("use a rate such as 800k, 4M or 12.5M")
+    unit = 1_000 if match[2] in "kK" else 1_000_000
+    return str(round(float(match[1]) * unit))
+
+
+def encoder_options(output_format: OutputFormat, bitrate: str | None) -> list[str]:
+    options = ["-c:v", output_format.encoder, *output_format.options]
+    if output_format.has_bitrate:
+        rate = bitrate or parse_bitrate(DEFAULT_BITRATE)
+        options += ["-b:v", rate, "-maxrate:v", rate, "-bufsize:v", str(int(rate) * 2)]
+    return options
 
 
 def run_checked(command: Sequence[str]) -> str:
@@ -221,7 +322,8 @@ def ffprobe(source: Path, ffprobe_bin: str) -> dict[str, Any]:
             "-v",
             "error",
             "-show_entries",
-            "format_tags:stream=index,codec_type,codec_name,pix_fmt,nb_frames,channels,channel_layout,avg_frame_rate,r_frame_rate,"
+            "format_tags:stream=index,codec_type,codec_name,codec_tag_string,pix_fmt,nb_frames,channels,"
+            "channel_layout,avg_frame_rate,r_frame_rate,"
             "color_range,color_space,color_transfer,color_primaries:stream_tags:stream_side_data=rotation",
             "-of",
             "json",
@@ -239,6 +341,30 @@ def stream_with_type(probe: dict[str, Any], stream_type: str) -> dict[str, Any] 
         (stream for stream in probe.get("streams", []) if stream.get("codec_type") == stream_type),
         None,
     )
+
+
+def audio_options(probe: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Map each audio stream, copying it where MOV allows. Also returns any notes."""
+    options: list[str] = []
+    notes: list[str] = []
+    output_index = 0
+    for stream in probe.get("streams", []):
+        if stream.get("codec_type") != "audio":
+            continue
+        codec = stream.get("codec_name")
+        if codec in (None, "none", "unknown"):
+            # For example, the Apple spatial audio track that iPhones add beside AAC.
+            tag = stream.get("codec_tag_string", "unknown")
+            notes.append(f"left out audio stream {stream['index']}, which FFmpeg cannot read ({tag})")
+            continue
+        options += ["-map", f"0:{stream['index']}"]
+        if codec in MOV_AUDIO_CODECS:
+            options += [f"-c:a:{output_index}", "copy"]
+        else:
+            options += [f"-c:a:{output_index}", "pcm_s24le"]
+            notes.append(f"converted {codec} audio to PCM, which MOV requires")
+        output_index += 1
+    return options, notes
 
 
 def source_timecode(probe: dict[str, Any]) -> str | None:
@@ -398,7 +524,7 @@ def colour_filter(video_stream: dict[str, Any]) -> str | None:
     return "setparams=" + ":".join(settings) if settings else None
 
 
-def braw_video_filter(proxy_height: int | None) -> str:
+def braw_video_filter(proxy_height: int | None, pixel_format: str = "nv12") -> str:
     """Convert the bridge's full-range RGB frames to tagged, video-range BT.709.
 
     Without an explicit matrix, FFmpeg converts RGB with BT.601 coefficients and
@@ -406,13 +532,17 @@ def braw_video_filter(proxy_height: int | None) -> str:
     """
     size = f"-2:{proxy_height}:" if proxy_height is not None else ""
     return (
-        f"scale={size}flags=lanczos:out_color_matrix=bt709:out_range=tv,format=nv12,"
+        f"scale={size}flags=lanczos:out_color_matrix=bt709:out_range=tv,format={pixel_format},"
         "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
     )
 
 
 def video_filter(
-    *, proxy_height: int | None, hardware_frames: bool, video_stream: dict[str, Any]
+    *,
+    proxy_height: int | None,
+    hardware_frames: bool,
+    video_stream: dict[str, Any],
+    pixel_format: str = "nv12",
 ) -> str | None:
     """Return the smallest filter graph needed for the output size and colour range."""
     filters: list[str] = []
@@ -425,8 +555,8 @@ def video_filter(
             scale.append("in_range=pc:out_range=tv")
         if scale:
             filters.append(f"scale={':'.join(scale)}:flags=lanczos")
-        # Software frames still need a VideoToolbox-compatible pixel format.
-        filters.append("format=nv12")
+        # Software frames still need a pixel format that the encoder accepts.
+        filters.append(f"format={pixel_format}")
     colour = colour_filter(video_stream)
     if colour:
         filters.append(colour)
@@ -442,6 +572,8 @@ def build_ffmpeg_command(
     ffmpeg_threads: int,
     hardware_decode: bool,
     proxy_height: int | None,
+    output_format: OutputFormat = OUTPUT_FORMATS["h264"],
+    bitrate: str | None = None,
 ) -> list[str]:
     """Build a command with no output frame-rate option, preserving source timing."""
     video_stream = stream_with_type(probe, "video")
@@ -452,8 +584,10 @@ def build_ffmpeg_command(
     if ffmpeg_threads >= 0:
         command.extend(["-threads", str(ffmpeg_threads)])
     # Frames that stay in VideoToolbox are neither range-converted nor turned upright.
-    hardware_frames = hardware_decode and not (
-        is_full_range(video_stream) or is_rotated(video_stream)
+    hardware_frames = (
+        hardware_decode
+        and output_format.hardware_frames
+        and not (is_full_range(video_stream) or is_rotated(video_stream))
     )
     if hardware_decode:
         # FFmpeg otherwise drops frames that fail to decode and still reports success.
@@ -467,34 +601,25 @@ def build_ffmpeg_command(
         [
             "-map",
             "0:v:0",
-            "-map",
-            "0:a?",
+            *audio_options(probe)[0],
             "-map_metadata",
             "0",
             "-map_metadata:s:v:0",
             "0:s:v:0",
             "-map_chapters",
             "0",
-            "-c:v",
-            "h264_videotoolbox",
-            "-profile:v",
-            "high",
-            "-b:v",
-            "4M",
-            "-maxrate:v",
-            "4M",
-            "-bufsize:v",
-            "8M",
+            *encoder_options(output_format, bitrate),
             # Do not specify -r: source timestamps and frame rate are retained.
             "-fps_mode:v",
             "passthrough",
-            "-c:a",
-            "copy",
         ]
     )
 
     filter_graph = video_filter(
-        proxy_height=proxy_height, hardware_frames=hardware_frames, video_stream=video_stream
+        proxy_height=proxy_height,
+        hardware_frames=hardware_frames,
+        video_stream=video_stream,
+        pixel_format=output_format.pixel_format,
     )
     if filter_graph:
         command.extend(["-vf", filter_graph])
@@ -565,6 +690,8 @@ def build_braw_ffmpeg_command(
     ffmpeg_bin: str,
     ffmpeg_threads: int,
     proxy_height: int | None,
+    output_format: OutputFormat = OUTPUT_FORMATS["h264"],
+    bitrate: str | None = None,
 ) -> list[str]:
     try:
         width = int(probe["decode_width"])
@@ -621,20 +748,11 @@ def build_braw_ffmpeg_command(
         command.extend(["-map", "1:a:0", "-c:a", output_codec])
     command.extend(
         [
-            "-c:v",
-            "h264_videotoolbox",
-            "-profile:v",
-            "high",
-            "-b:v",
-            "4M",
-            "-maxrate:v",
-            "4M",
-            "-bufsize:v",
-            "8M",
+            *encoder_options(output_format, bitrate),
             "-fps_mode:v",
             "passthrough",
             "-vf",
-            braw_video_filter(proxy_height),
+            braw_video_filter(proxy_height, output_format.pixel_format),
             "-color_range",
             "tv",
             "-colorspace",
@@ -751,6 +869,8 @@ def run_braw_ffmpeg(
             ffmpeg_bin=args.ffmpeg,
             ffmpeg_threads=args.ffmpeg_threads,
             proxy_height=args.proxy_height,
+            output_format=OUTPUT_FORMATS[args.format],
+            bitrate=args.bitrate,
         )
         ffmpeg_process = subprocess.Popen(
             ffmpeg_command,
@@ -811,14 +931,118 @@ def run_braw_ffmpeg(
         stop_process(ffmpeg_process)
 
 
+def find_redline(configured: str | None) -> str | None:
+    if configured:
+        return shutil.which(str(Path(configured).expanduser()))
+    found = shutil.which("REDline")
+    if found:
+        return found
+    for pattern in REDLINE_LOCATIONS:
+        for path in sorted(Path("/Applications").glob(pattern)):
+            return str(path)
+    return None
+
+
+def redline_decode_scale(redline: str, source: Path, proxy_height: int | None) -> int:
+    """Pick the smallest REDline debayer (1/1 to 1/8) that still covers the proxy."""
+    if proxy_height is None:
+        return 1
+    match = re.search(
+        r"^\s*Frame Height\s*:\s*(\d+)",
+        run_checked([redline, "--i", str(source), "--printMeta", "1"]),
+        re.IGNORECASE | re.MULTILINE,
+    )
+    height = int(match[1]) if match else 0
+    return next((scale for scale in (8, 4, 2) if height // scale >= proxy_height), 1)
+
+
+def redline_command(redline: str, source: Path, folder: Path, proxy_height: int | None) -> list[str]:
+    command = [redline, "--i", str(source), "--outDir", str(folder), "--o", "decoded"]
+    command += ["--format", "201", "--PRcodec", "2"]  # ProRes 422 LT
+    command += ["--res", str(redline_decode_scale(redline, source, proxy_height))]
+    if proxy_height is not None:
+        command += ["--resizeY", str(proxy_height), "--fit", "2"]
+    # The shot's own exposure and white balance, developed with IPP2 to Rec.709 / BT.1886.
+    command += ["--useMeta", "--colorSciVersion", "3", "--colorSpace", "13", "--gammaCurve", "32"]
+    return command
+
+
+def art_command(art_cmd: str, source: Path, folder: Path, proxy_height: int | None) -> list[str]:
+    command = [art_cmd, "process", "--input", str(source), "--output", str(folder / "decoded.mxf")]
+    command += ["--video-codec", "prores422lt", "--target-colorspace", "Rec.709/D65/BT.1886"]
+    if proxy_height is not None:
+        command += ["--output-height", str(proxy_height)]
+    return command
+
+
+def vendor_decode(source: Path, folder: Path, args: argparse.Namespace) -> Path:
+    """Develop camera RAW into a temporary Rec.709 ProRes file."""
+    if source.suffix.lower() in REDLINE_EXTENSIONS:
+        redline = find_redline(args.redline)
+        if redline is None:
+            raise ProxygenError(
+                "RED and Nikon RAW need REDline, which is part of the free REDCINE-X PRO. "
+                "Install it, or pass --redline /path/to/REDline"
+            )
+        command = redline_command(redline, source, folder, args.proxy_height)
+    else:
+        art_cmd = shutil.which(str(Path(args.art_cmd).expanduser()))
+        if art_cmd is None:
+            hint = "Install ARRI Reference Tool CMD, or pass --art-cmd /path/to/art-cmd"
+            if source.suffix.lower() in ARRI_FRAME_EXTENSIONS:
+                raise ProxygenError(f"ARRIRAW needs ARRI's free art-cmd. {hint}")
+            raise ProxygenError(
+                "FFmpeg cannot decode this clip's video. If it is ARRIRAW or ARRICORE: "
+                f"{hint}. Sony X-OCN and other RAW recordings in MXF are not supported"
+            )
+        command = art_command(art_cmd, source, folder, args.proxy_height)
+
+    output = run_checked(command)
+    decoded = sorted(path for path in folder.iterdir() if path.suffix.lower() in {".mov", ".mxf"})
+    if len(decoded) != 1:
+        raise ProxygenError(
+            f"{Path(command[0]).name} did not produce a decoded clip:\n{compact_ffmpeg_error(output)}"
+        )
+    return decoded[0]
+
+
+def needs_vendor_decode(source: Path, probe: dict[str, Any] | None) -> bool:
+    extension = source.suffix.lower()
+    if probe is None:
+        return extension in REDLINE_EXTENSIONS | ARRI_FRAME_EXTENSIONS
+    video = stream_with_type(probe, "video")
+    if video is None:
+        return False
+    codec = video.get("codec_name")
+    if codec == "prores_raw" or video.get("codec_tag_string") in {"aprn", "aprh"}:
+        # Recent FFmpeg decodes it only to undeveloped sensor data, which looks dark and green.
+        raise ProxygenError("ProRes RAW is not supported. Make this proxy in EditReady or Resolve")
+    return extension == ".mxf" and codec in (None, "none", "unknown")
+
+
+def assume_rec709(probe: dict[str, Any]) -> None:
+    """Vendor tools were asked for Rec.709, so say so where their file does not."""
+    video = stream_with_type(probe, "video") or {}
+    for key, value in {
+        "color_range": "tv",
+        "color_space": "bt709",
+        "color_transfer": "bt709",
+        "color_primaries": "bt709",
+    }.items():
+        if video.get(key) in (None, "unknown", "unspecified", "reserved"):
+            video[key] = value
+
+
 def proxy_one(
     job: Job,
     *,
     args: argparse.Namespace,
     print_lock: threading.Lock,
+    vendor_lock: threading.Lock,
 ) -> Result:
     destination = job.destination
     temporary: Path | None = None
+    decode_folder: Path | None = None
     if destination.exists() and not destination.is_file():
         return Result(job, "failed", f"destination exists but is not a file: {destination}")
     existing = destination if destination.is_file() else job.legacy_destination
@@ -863,16 +1087,37 @@ def proxy_one(
                 info(f"DONE  {destination}")
             return Result(job, "done")
 
-        probe = ffprobe(job.source, args.ffprobe)
+        source = job.source
+        probe = None if needs_vendor_decode(source, None) else ffprobe(source, args.ffprobe)
+        if probe is None or needs_vendor_decode(source, probe):
+            decode_folder = Path(
+                tempfile.mkdtemp(prefix=f".{destination.stem}.", suffix=".decode", dir=destination.parent)
+            )
+            # Vendor tools use the whole GPU, so they take turns.
+            with vendor_lock:
+                source = vendor_decode(job.source, decode_folder, args)
+            probe = ffprobe(source, args.ffprobe)
+            assume_rec709(probe)
+            if stream_with_type(probe, "audio") is None:
+                with print_lock:
+                    info(f"NOTE  {job.source} (the decoded clip has no audio)")
+        for note in audio_options(probe)[1]:
+            with print_lock:
+                info(f"NOTE  {job.source} ({note})")
 
+        output_options = {
+            "proxy_height": args.proxy_height,
+            "output_format": OUTPUT_FORMATS[args.format],
+            "bitrate": args.bitrate,
+        }
         hardware_command = build_ffmpeg_command(
-            source=job.source,
+            source=source,
             temporary_destination=temporary,
             probe=probe,
             ffmpeg_bin=args.ffmpeg,
             ffmpeg_threads=args.ffmpeg_threads,
             hardware_decode=True,
-            proxy_height=args.proxy_height,
+            **output_options,
         )
         succeeded, hardware_error = run_ffmpeg(hardware_command)
         if succeeded:
@@ -882,15 +1127,15 @@ def proxy_one(
         if not succeeded:
             temporary.unlink(missing_ok=True)
             with print_lock:
-                info(f"RETRY {job.source} (CPU decode/scale, VideoToolbox encode)")
+                info(f"RETRY {job.source} (CPU decode/scale)")
             cpu_command = build_ffmpeg_command(
-                source=job.source,
+                source=source,
                 temporary_destination=temporary,
                 probe=probe,
                 ffmpeg_bin=args.ffmpeg,
                 ffmpeg_threads=args.ffmpeg_threads,
                 hardware_decode=False,
-                proxy_height=args.proxy_height,
+                **output_options,
             )
             succeeded, cpu_error = run_ffmpeg(cpu_command)
             if not succeeded:
@@ -918,6 +1163,36 @@ def proxy_one(
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         return Result(job, "failed", str(exc))
+    finally:
+        if decode_folder is not None:
+            shutil.rmtree(decode_folder, ignore_errors=True)
+
+
+def sequence_name(path: Path) -> str:
+    """The clip name of an ARRIRAW frame file: A001C001_R00H.0000123.ari gives A001C001_R00H."""
+    return re.sub(r"[._-]\d{4,}$", "", path.stem) or path.stem
+
+
+def is_continuation(path: Path) -> bool:
+    """True for a file that belongs to a clip already represented by its first file."""
+    if path.suffix.lower() == ".r3d":
+        # RED splits long clips into NAME_001.R3D, NAME_002.R3D; REDline reads them all from _001.
+        match = re.fullmatch(r"(.+_)(\d{3})", path.stem)
+        return bool(
+            match and match[2] != "001" and path.with_name(f"{match[1]}001{path.suffix}").is_file()
+        )
+    return False
+
+
+def unsupported_sources(source_root: Path) -> dict[Path, str]:
+    """Folders holding camera originals that this tool cannot turn into proxies."""
+    found: dict[Path, str] = {}
+    for path in source_root.rglob("*"):
+        camera = UNSUPPORTED_EXTENSIONS.get(path.suffix.lower())
+        if camera and not path.name.startswith("."):
+            # CinemaDNG has one file per frame, so name its folder once.
+            found[path.parent if path.suffix.lower() == ".dng" else path] = camera
+    return dict(sorted(found.items()))
 
 
 def discover_jobs(source_root: Path, destination_root: Path, suffix: str = "_proxy") -> list[Job]:
@@ -929,13 +1204,23 @@ def discover_jobs(source_root: Path, destination_root: Path, suffix: str = "_pro
             if not source.name.startswith(".")
             and source.suffix.lower() in VIDEO_EXTENSIONS
             and source.is_file()
+            and not is_continuation(source)
         ),
         key=lambda path: str(path).lower(),
     )
-    legacies = {
-        source: (destination_root / source.relative_to(source_root)).with_suffix(".mov")
-        for source in sources
-    }
+    legacies: dict[Path, Path] = {}
+    sequences: set[tuple[Path, str, str]] = set()
+    for source in sources:
+        name = source.stem
+        if source.suffix.lower() in ARRI_FRAME_EXTENSIONS:
+            # One file per frame: the first frame stands for the clip.
+            name = sequence_name(source)
+            key = (source.parent, name, source.suffix.lower())
+            if key in sequences:
+                continue
+            sequences.add(key)
+        folder = destination_root / source.parent.relative_to(source_root)
+        legacies[source] = folder / f"{name}.mov"
     # Compared case-insensitively, because macOS volumes usually are.
     name_counts = Counter(str(legacy).casefold() for legacy in legacies.values())
     destinations = {}
@@ -983,8 +1268,8 @@ def default_jobs() -> int:
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Recursively create source-resolution, 4 Mbps H.264 QuickTime proxies with "
-            "copied audio, timecode, and metadata."
+            "Recursively create QuickTime proxies with copied audio, timecode, and metadata. "
+            "The default is source-resolution H.264 at 4 Mbps."
         )
     )
     parser.add_argument("input_folder", type=Path, help="folder containing source videos")
@@ -1018,6 +1303,18 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="scale proxies to 720 pixels high, preserving aspect ratio",
     )
     parser.set_defaults(proxy_height=None)
+    parser.add_argument(
+        "--format",
+        choices=OUTPUT_FORMATS,
+        default="h264",
+        help="video format of the proxies (default: h264)",
+    )
+    parser.add_argument(
+        "--bitrate",
+        type=parse_bitrate,
+        metavar="RATE",
+        help=f"video bitrate for h264 and hevc, such as 800k or 10M (default: {DEFAULT_BITRATE})",
+    )
     parser.add_argument("--suffix", default="_proxy", help="append this suffix before .mov (default: _proxy)")
     parser.add_argument("--overwrite", action="store_true", help="replace completed proxy files")
     parser.add_argument("--dry-run", action="store_true", help="list jobs without transcoding")
@@ -1035,7 +1332,14 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         default=str(BRAW_BRIDGE_DEFAULT),
         help="path for the compiled Blackmagic RAW bridge (default: beside this script)",
     )
-    return parser.parse_args(argv)
+    parser.add_argument("--redline", help="path to REDline, used for RED and Nikon RAW clips")
+    parser.add_argument(
+        "--art-cmd", default="art-cmd", help="path to ARRI's art-cmd, used for ARRIRAW clips"
+    )
+    args = parser.parse_args(argv)
+    if args.bitrate and not OUTPUT_FORMATS[args.format].has_bitrate:
+        parser.error(f"--bitrate does not apply to {args.format}, which sets its own data rate")
+    return args
 
 
 def validate_arguments(args: argparse.Namespace) -> tuple[Path, Path]:
@@ -1049,11 +1353,14 @@ def validate_arguments(args: argparse.Namespace) -> tuple[Path, Path]:
         raise ProxygenError(f"FFmpeg executable not found: {args.ffmpeg}")
     if not command_exists(args.ffprobe):
         raise ProxygenError(f"FFprobe executable not found: {args.ffprobe}")
-    if not has_h264_videotoolbox(args.ffmpeg):
-        raise ProxygenError(
-            "FFmpeg does not provide the h264_videotoolbox encoder; install an Apple "
-            "VideoToolbox-enabled FFmpeg build"
+    encoder = OUTPUT_FORMATS[args.format].encoder
+    if not has_encoder(args.ffmpeg, encoder):
+        hint = (
+            "; install an Apple VideoToolbox-enabled FFmpeg build"
+            if encoder.endswith("_videotoolbox")
+            else ""
         )
+        raise ProxygenError(f"FFmpeg does not provide the {encoder} encoder{hint}")
 
     source_root = args.input_folder.expanduser().resolve()
     destination_root = args.output_folder.expanduser().resolve()
@@ -1079,13 +1386,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         error(str(exc))
         return 2
 
+    for path, camera in unsupported_sources(source_root).items():
+        print(f"warning: no proxy for {path} ({camera} is not supported)", file=sys.stderr)
+
     if not jobs:
         error(f"no supported video files found in {source_root}")
         return 1
 
     info(
-        f"Found {len(jobs)} source file(s); running up to {args.jobs} concurrent "
-        "VideoToolbox job(s)."
+        f"Found {len(jobs)} source clip(s); running up to {args.jobs} concurrent "
+        f"{args.format} job(s)."
     )
     if args.dry_run:
         for job in jobs:
@@ -1101,10 +1411,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         info(f"Blackmagic RAW SDK bridge ready: {bridge}")
 
     print_lock = threading.Lock()
+    vendor_lock = threading.Lock()
     results: list[Result] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
         futures = [
-            executor.submit(proxy_one, job, args=args, print_lock=print_lock) for job in jobs
+            executor.submit(
+                proxy_one, job, args=args, print_lock=print_lock, vendor_lock=vendor_lock
+            )
+            for job in jobs
         ]
         for future in concurrent.futures.as_completed(futures):
             results.append(future.result())
