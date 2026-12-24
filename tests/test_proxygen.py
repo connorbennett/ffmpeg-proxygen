@@ -4,6 +4,7 @@ The end-to-end tests need ffmpeg and ffprobe. A stand-in encoder replaces
 VideoToolbox, so they also run on machines that aren't Macs.
 """
 
+import argparse
 import importlib.machinery
 import importlib.util
 import json
@@ -32,7 +33,7 @@ SHIM = """#!{python}
 import os, sys
 args = sys.argv[1:]
 if "-encoders" in args:
-    print("h264_videotoolbox")
+    print("h264_videotoolbox hevc_videotoolbox prores_ks dnxhd")
     sys.exit()
 if "-hwaccel" in args:
     if os.environ.get("SHIM_HARDWARE") != "drop":
@@ -45,7 +46,8 @@ if "-hwaccel" in args:
         kept += [] if count else args[:1]
         args = args[count or 1:]
     args = kept[:-1] + ["-frames:v", "3", kept[-1]]
-args = ["libx264" if arg == "h264_videotoolbox" else arg for arg in args]
+swap = {{"h264_videotoolbox": "libx264", "hevc_videotoolbox": "libx265"}}
+args = [swap.get(arg, arg) for arg in args]
 os.execv({ffmpeg!r}, ["ffmpeg", *args])
 """
 
@@ -99,6 +101,59 @@ class DiscoveryTests(TemporaryFolderTest):
     def test_remaining_name_clash_is_still_reported(self):
         with self.assertRaises(proxygen.ProxygenError):
             self.names("A001.mov", "A001.mp4", "A001_mov.mov")
+
+
+    def test_red_segments_become_one_clip(self):
+        self.assertEqual(
+            self.names("A001_C001_0101AB_001.R3D", "A001_C001_0101AB_002.R3D", "B001_C001_002.R3D"),
+            {
+                "A001_C001_0101AB_001.R3D": "A001_C001_0101AB_001_proxy.mov",
+                "B001_C001_002.R3D": "B001_C001_002_proxy.mov",
+            },
+        )
+
+    def test_arriraw_frames_become_one_clip(self):
+        self.assertEqual(
+            self.names("A/A001C001_R00H.0000001.ari", "A/A001C001_R00H.0000002.ari", "A/A001C002_R00H.0000001.ari"),
+            {
+                "A/A001C001_R00H.0000001.ari": "A/A001C001_R00H_proxy.mov",
+                "A/A001C002_R00H.0000001.ari": "A/A001C002_R00H_proxy.mov",
+            },
+        )
+
+    def test_unsupported_raw_is_listed(self):
+        self.names("A.CRM", "dng/1.dng", "dng/2.dng", "._B.CRM", "C.mov")
+        self.assertEqual(
+            proxygen.unsupported_sources(self.source),
+            {self.source / "A.CRM": "Canon Cinema RAW", self.source / "dng": "CinemaDNG"},
+        )
+
+
+class ProbeTests(unittest.TestCase):
+    def test_unreadable_audio_is_left_out_and_unsupported_audio_is_converted(self):
+        streams = [
+            {"index": 0, "codec_type": "video"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            {"index": 2, "codec_type": "audio", "codec_tag_string": "apac"},
+            {"index": 3, "codec_type": "audio", "codec_name": "opus"},
+        ]
+        options, notes = proxygen.audio_options({"streams": streams})
+        self.assertEqual(
+            options, ["-map", "0:1", "-c:a:0", "copy", "-map", "0:3", "-c:a:1", "pcm_s24le"]
+        )
+        self.assertEqual(len(notes), 2)
+
+    def test_prores_raw_is_refused(self):
+        probe = {"streams": [{"codec_type": "video", "codec_name": "prores_raw"}]}
+        with self.assertRaises(proxygen.ProxygenError):
+            proxygen.needs_vendor_decode(Path("A.mov"), probe)
+
+    def test_bitrates(self):
+        self.assertEqual(proxygen.parse_bitrate("800k"), "800000")
+        self.assertEqual(proxygen.parse_bitrate("12.5M"), "12500000")
+        for value in ("10", "0M", "fast"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                proxygen.parse_bitrate(value)
 
 
 @unittest.skipUnless(HAS_FFMPEG, "needs ffmpeg and ffprobe")
@@ -180,6 +235,94 @@ class EndToEndTests(TemporaryFolderTest):
         self.assertIn("RETRY", result.stdout)
         video = self.streams(self.output / "A001_proxy.mov")["streams"][0]
         self.assertEqual(video["nb_frames"], "10")
+
+    def test_output_formats(self):
+        self.make_clip("A001.mov")
+        expected = {
+            "h264": ("h264", None),
+            "hevc": ("hevc", None),
+            "prores-proxy": ("prores", "Proxy"),
+            "prores-lt": ("prores", "LT"),
+            "prores": ("prores", "Standard"),
+            "prores-hq": ("prores", "HQ"),
+            "dnxhr-lb": ("dnxhd", "DNXHR LB"),
+            "dnxhr-sq": ("dnxhd", "DNXHR SQ"),
+            "dnxhr-hq": ("dnxhd", "DNXHR HQ"),
+        }
+        self.assertEqual(set(expected), set(proxygen.OUTPUT_FORMATS))
+        for name, (codec, profile) in expected.items():
+            with self.subTest(format=name):
+                result = self.run_tool("--overwrite", "--format", name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                video = self.streams(self.output / "A001_proxy.mov")["streams"][0]
+                self.assertEqual(video["codec_name"], codec)
+                if profile:
+                    self.assertEqual(video["profile"], profile)
+
+    def test_bitrate_is_refused_where_it_has_no_effect(self):
+        result = self.run_tool("--format", "prores", "--bitrate", "10M")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--bitrate does not apply", result.stderr)
+
+    def test_opus_audio_no_longer_fails(self):
+        self.make_clip("A001.mkv", "-c:a", "libopus")
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.streams(self.output / "A001_proxy.mov")["streams"][1]["codec_name"], "pcm_s24le"
+        )
+
+    def fake_vendor_tool(self, name, script):
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n{script}")
+        path.chmod(0o755)
+        return path
+
+    def test_red_clip_goes_through_redline(self):
+        (self.source / "A001_C001_001.R3D").touch()
+        sample = self.make_clip("../sample.mov")
+        log = self.root / "log"
+        redline = self.fake_vendor_tool(
+            "REDline",
+            "import shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--printMeta' in args:\n"
+            "    print('Frame Height:\\t4320')\n"
+            "    sys.exit()\n"
+            f"open({str(log)!r}, 'w').write(' '.join(args))\n"
+            f"shutil.copy({str(sample)!r}, args[args.index('--outDir') + 1] + '/decoded.mov')\n",
+        )
+        result = self.run_tool("--1080p", "--redline", str(redline))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--res 4 --resizeY 1080", log.read_text())
+        # Only the finished proxy is left behind, tagged Rec.709.
+        self.assertEqual(
+            [path.name for path in self.output.iterdir()], ["A001_C001_001_proxy.mov"]
+        )
+        video = self.streams(self.output / "A001_C001_001_proxy.mov")["streams"][0]
+        self.assertEqual((video["height"], video["color_space"]), (1080, "bt709"))
+
+    def test_arriraw_goes_through_art_cmd_and_failures_clean_up(self):
+        (self.source / "A001C001.0000001.ari").touch()
+        sample = self.make_clip("../sample.mov")
+        good = self.fake_vendor_tool(
+            "art-good",
+            f"import shutil, sys\nshutil.copy({str(sample)!r}, sys.argv[sys.argv.index('--output') + 1])\n",
+        )
+        silent = self.fake_vendor_tool("art-silent", "print('no clip found')\n")
+        result = self.run_tool("--art-cmd", str(silent))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not produce a decoded clip", result.stderr)
+        self.assertEqual(list(self.output.iterdir()), [])
+        result = self.run_tool("--art-cmd", str(good))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.output / "A001C001_proxy.mov").is_file())
+
+    def test_missing_vendor_tool_is_explained(self):
+        (self.source / "A001.ari").touch()
+        result = self.run_tool("--art-cmd", str(self.root / "missing"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("needs ARRI's free art-cmd", result.stderr)
 
     def test_full_range_source_becomes_tagged_video_range(self):
         # Full-range mid grey-ish luma 200 is 16 + 200 * 219 / 255 = 188 in video range.
