@@ -222,7 +222,7 @@ def ffprobe(source: Path, ffprobe_bin: str) -> dict[str, Any]:
             "error",
             "-show_entries",
             "format_tags:stream=index,codec_type,codec_name,pix_fmt,nb_frames,channels,channel_layout,avg_frame_rate,r_frame_rate,"
-            "color_range,color_space,color_transfer,color_primaries:stream_tags",
+            "color_range,color_space,color_transfer,color_primaries:stream_tags:stream_side_data=rotation",
             "-of",
             "json",
             str(source),
@@ -354,6 +354,11 @@ def is_full_range(video_stream: dict[str, Any]) -> bool:
     ).startswith("yuvj")
 
 
+def is_rotated(video_stream: dict[str, Any]) -> bool:
+    """True for clips such as portrait phone video, stored sideways with a rotation flag."""
+    return any(data.get("rotation") for data in video_stream.get("side_data_list", []))
+
+
 def output_colour(video_stream: dict[str, Any]) -> dict[str, str]:
     """The proxy's colour signalling: the source's own, always in video range."""
     colour = {
@@ -446,8 +451,10 @@ def build_ffmpeg_command(
     command = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y"]
     if ffmpeg_threads >= 0:
         command.extend(["-threads", str(ffmpeg_threads)])
-    # VideoToolbox scaling cannot convert full-range pictures to video range.
-    hardware_frames = hardware_decode and not is_full_range(video_stream)
+    # Frames that stay in VideoToolbox are neither range-converted nor turned upright.
+    hardware_frames = hardware_decode and not (
+        is_full_range(video_stream) or is_rotated(video_stream)
+    )
     if hardware_decode:
         # FFmpeg otherwise drops frames that fail to decode and still reports success.
         command.extend(["-xerror", "-hwaccel", "videotoolbox"])
